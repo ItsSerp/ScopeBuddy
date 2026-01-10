@@ -177,6 +177,30 @@ kde_auto_args_preflight() {
     fi
     return 0
 }
+# Validates capability to run $SCB_AUTO_* on Wayland compositors with wlr-randr
+# Returns 0 if dependencies are met, 1 otherwise (silent check).
+wayland_auto_args_preflight() {
+    # Check for Wayland session (not KDE or GNOME which have their own backends)
+    if [ "$XDG_SESSION_TYPE" != "wayland" ]; then
+        return 1
+    fi
+    # Exclude KDE and GNOME since they have their own specialized backends
+    if [ "$XDG_CURRENT_DESKTOP" = "KDE" ] || [ "$KDE_FULL_SESSION" = "true" ]; then
+        return 1
+    fi
+    if [ "$XDG_CURRENT_DESKTOP" = "GNOME" ] || [ "$DESKTOP_SESSION" = "gnome" ]; then
+        return 1
+    fi
+    # Check that jq is available
+    if ! command -v jq >/dev/null 2>&1; then
+        return 1
+    fi
+    # Check that wlr-randr is available
+    if ! command -v wlr-randr >/dev/null 2>&1; then
+        return 1
+    fi
+    return 0
+}
 # Validates capability to run $SCB_AUTO_* on GNOME with gdctl
 # Returns 0 if dependencies are met, 1 otherwise (silent check).
 gnome_gdctl_auto_args_preflight() {
@@ -205,19 +229,6 @@ gnome_randr_auto_args_preflight() {
     fi
     # Check that gnome-randr is available (using GNOME_RANDR_COMMAND which can be customized)
     if ! command -v "$GNOME_RANDR_COMMAND" >/dev/null 2>&1; then
-        return 1
-    fi
-    return 0
-}
-# Validates capability to run $SCB_AUTO_* on a Wlroots compositor
-# Returns 0 if dependencies are met, 1 otherwise (silent check).
-wlr_auto_args_preflight() {
-    # Check that jq is available
-    if ! command -v jq >/dev/null 2>&1; then
-        return 1
-    fi
-    # Check that wlr-randr is available
-    if ! command -v "$WLR_RANDR_COMMAND" >/dev/null 2>&1; then
         return 1
     fi
     return 0
@@ -336,6 +347,7 @@ gnome_randr_get_mode_info() {
         }
     '
 }
+
 # Check if VRR is active on the primary display via gnome-randr.
 # Returns "true" if VRR is active, "false" otherwise.
 gnome_randr_check_vrr() {
@@ -373,14 +385,15 @@ wlr_get_primary_display() {
     # if so, just get that by connector name.
     local prefer="$1"
     # shellcheck disable=SC2155
-    local gdctl_output=$("$WLR_RANDR_COMMAND" --json)
+    local wlr_output=$("$WLR_RANDR_COMMAND" --json)
     if [ -n "$prefer" ]; then
         # Try to select the output by its connector name
-        echo "$gdctl_output" | jq -c --arg prefer "$prefer" '
+        echo "$wlr_output" | jq -c --arg prefer "$prefer" '
             .[] | select(.name == $prefer)
         '
     else
-        show_error_dialog "Wlroots Error" "Primary display not supported!" 1
+        # Return the first available display
+        echo "$wlr_output" | jq -c '.[0]'
     fi
 }
 # Selectively extracts mode info from wlr-randr for use with SCB_AUTO_*.
@@ -409,6 +422,13 @@ nonsteam_appid_detect() {
         APPID_FOLDER="heroic"
         # Set auto appid
         AUTO_APPID="$APPID_FOLDER/"$(echo "$command" | perl -pe 's/.+"heroic:\/\/launch\?appName=(.+)&.+\s+/\1/')
+
+    # Detect games launched by Lutris
+    elif echo "$command" | grep -E "lutris:rungame(id)?/" > /dev/null; then
+        # Set APPID_FOLDER
+        APPID_FOLDER="lutris"
+        # Set auto appid
+        AUTO_APPID="$APPID_FOLDER/"$(echo "$command" | perl -pe 's/.+"lutris:rungame(?:id)?\/(.+)"\s+/\1/')
     fi
 
     # Make config folder
@@ -496,6 +516,13 @@ if [ -z "$SCB_APPID" ]; then
     SCB_APPID="$AUTO_APPID"
 fi
 
+# If $SCB_APPID is still not set, attempt to get it from Lutris GAME_NAME
+if [ -z "$SCB_APPID" ] || [ "$SCB_APPID" = "null" ]; then
+    if [ -n "$GAME_NAME" ]; then
+        SCB_APPID="lutris/$GAME_NAME"
+    fi
+fi
+
 # Load the SCB config file if it exists then apply the default args
 if [ -f "$SCB_CONFIGFILE" ]; then
     # Source the config from SCB_CONF
@@ -521,7 +548,7 @@ if [ -f "$SCB_CONFIGFILE" ]; then
     PREFER_OUTPUT=$(echo "$gamescope_opts" | sed -nE 's/.*(-O|--prefer-output)[[:space:]]+([^[:space:]]+).*/\2/p')
 
     # Determine which desktop environment backend to use for auto-detection.
-    # Run KDE/GNOME preflight once and remember the result to avoid repeated messages.
+    # Run KDE/GNOME/Wayland preflight once and remember the result to avoid repeated messages.
     SCB_DETECT="none"
     if kde_auto_args_preflight; then
         SCB_DETECT="kde"
@@ -529,11 +556,12 @@ if [ -f "$SCB_CONFIGFILE" ]; then
         SCB_DETECT="gnome_gdctl"
     elif gnome_randr_auto_args_preflight; then
         SCB_DETECT="gnome_randr"
-    elif wlr_auto_args_preflight; then
-        SCB_DETECT="wlroots"
+    elif wayland_auto_args_preflight; then
+        SCB_DETECT="wayland"
     else
         SCB_DETECT="none"
     fi
+    echo "Auto-detection backend selected: $SCB_DETECT"
 
     # Warn if auto-detection is requested but no backend was detected
     if [ "$SCB_DETECT" = "none" ] && [ "$SCB_ANY_AUTO_FEAT_ENABLED" -gt 0 ]; then
@@ -555,10 +583,11 @@ Please disable these flags in your ScopeBuddy configuration.
 Required dependencies:
   • KDE Plasma: kscreen-doctor and jq
   • GNOME: gdctl (with --format=json) or gnome-randr
-  • Wlroots: wlr-randr (with --json)
+  • Other Wayland compositors (niri, sway, river, etc.): wlr-randr and jq
 
 Current desktop: ${XDG_CURRENT_DESKTOP:-not set}
 Session: ${DESKTOP_SESSION:-not set}
+Session type: ${XDG_SESSION_TYPE:-not set}
 
 For more information, see:
 https://github.com/HikariKnight/ScopeBuddy#auto-detection-features-scb_auto_"
@@ -581,8 +610,8 @@ https://github.com/HikariKnight/ScopeBuddy#auto-detection-features-scb_auto_"
             MODE_INFO=$(gnome_randr_get_mode_info "$PREFER_OUTPUT")
             WIDTH=$(echo "$MODE_INFO" | jq -r '.width')
             HEIGHT=$(echo "$MODE_INFO" | jq -r '.height')
-        elif [ "$SCB_DETECT" = "wlroots" ]; then
-            # width/height are mode-specific values from the Wlroots compositor via wlr-randr
+        elif [ "$SCB_DETECT" = "wayland" ]; then
+            # width/height are mode-specific values from Wayland compositors via wlr-randr
             MODE_INFO=$(wlr_get_mode_info "$PREFER_OUTPUT")
             WIDTH=$(echo "$MODE_INFO" | jq -r '.width')
             HEIGHT=$(echo "$MODE_INFO" | jq -r '.height')
@@ -590,6 +619,7 @@ https://github.com/HikariKnight/ScopeBuddy#auto-detection-features-scb_auto_"
             WIDTH=""
             HEIGHT=""
         fi
+        echo "Auto-detected resolution: ${WIDTH}x${HEIGHT}"
         if [ -n "$WIDTH" ] && [ -n "$HEIGHT" ]; then
             gamescope_opts=$(replace_or_append_arg "$gamescope_opts" "-W[[:space:]]*[0-9]+" "-W $WIDTH")
             gamescope_opts=$(replace_or_append_arg "$gamescope_opts" "-H[[:space:]]*[0-9]+" "-H $HEIGHT")
@@ -614,10 +644,10 @@ https://github.com/HikariKnight/ScopeBuddy#auto-detection-features-scb_auto_"
             if [[ "$GNOME_RANDR_HDR_STATE" == "1" ]]; then
                 gamescope_opts=$(verify_or_append_arg "$gamescope_opts" "--hdr-enabled")
             fi
-        elif [ "$SCB_DETECT" = "wlroots" ]; then
-            # Check if HDR is enabled on Wlroots
-            CONNECTOR=$(wlr_get_primary_display "$PREFER_OUTPUT" 2>/dev/null)
+        elif [ "$SCB_DETECT" = "wayland" ]; then
+            # Check if HDR is enabled on Wayland compositor via wlr-randr
             # TODO: Not supported; stub for future support
+            CONNECTOR=$(wlr_get_primary_display "$PREFER_OUTPUT" 2>/dev/null)
         fi
     fi
     if [ "$SCB_AUTO_VRR" -eq 1 ]; then
@@ -638,8 +668,8 @@ https://github.com/HikariKnight/ScopeBuddy#auto-detection-features-scb_auto_"
             if [[ "$GNOME_RANDR_VRR_STATE" == "true" ]]; then
                 gamescope_opts=$(verify_or_append_arg "$gamescope_opts" "--adaptive-sync")
             fi
-        elif [ "$SCB_DETECT" = "wlroots" ]; then
-            # Check if VRR is enabled on Wlroots via wlr-randr
+        elif [ "$SCB_DETECT" = "wayland" ]; then
+            # Check if VRR is enabled on Wayland compositor via wlr-randr
             WLR_VRR_STATE=$(wlr_get_primary_display "$PREFER_OUTPUT" | jq -r '.adaptive_sync')
             if [[ "$WLR_VRR_STATE" == "true" ]]; then
                 gamescope_opts=$(verify_or_append_arg "$gamescope_opts" "--adaptive-sync")
@@ -654,7 +684,7 @@ https://github.com/HikariKnight/ScopeBuddy#auto-detection-features-scb_auto_"
         elif [ "$SCB_DETECT" = "gnome_randr" ]; then
             MODE_INFO=$(gnome_randr_get_mode_info "$PREFER_OUTPUT")
             REFRESH_RATE=$(echo "$MODE_INFO" | jq -r '.refresh')
-        elif [ "$SCB_DETECT" = "wlroots" ]; then
+        elif [ "$SCB_DETECT" = "wayland" ]; then
             MODE_INFO=$(wlr_get_mode_info "$PREFER_OUTPUT")
             REFRESH_RATE=$(echo "$MODE_INFO" | jq -r '.refresh')
         else
@@ -672,14 +702,14 @@ https://github.com/HikariKnight/ScopeBuddy#auto-detection-features-scb_auto_"
         elif [ "$SCB_DETECT" = "gnome_randr" ]; then
             MODE_INFO=$(gnome_randr_get_mode_info "$PREFER_OUTPUT")
             REFRESH_RATE=$(echo "$MODE_INFO" | jq -r '.refresh')
-        elif [ "$SCB_DETECT" = "wlroots" ]; then
+        elif [ "$SCB_DETECT" = "wayland" ]; then
             MODE_INFO=$(wlr_get_mode_info "$PREFER_OUTPUT")
             REFRESH_RATE=$(echo "$MODE_INFO" | jq -r '.refresh')
         else
             REFRESH_RATE=""
         fi
         if [ -n "$REFRESH_RATE" ]; then
-                gamescope_opts=$(replace_or_append_arg "$gamescope_opts" "--framerate-limit[[:space:]]*[0-9.]+" "--framerate-limit $REFRESH_RATE")
+            gamescope_opts=$(replace_or_append_arg "$gamescope_opts" "--framerate-limit[[:space:]]*[0-9.]+" "--framerate-limit $REFRESH_RATE")
         fi
     fi
 else
