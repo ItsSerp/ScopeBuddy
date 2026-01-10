@@ -170,11 +170,18 @@ kde_auto_args_preflight() {
     fi
     return 0
 }
-# Validates capability to run $SCB_AUTO_* on niri with wlr-randr
+# Validates capability to run $SCB_AUTO_* on Wayland compositors with wlr-randr
 # Returns 0 if dependencies are met, 1 otherwise (silent check).
-niri_auto_args_preflight() {
-    # Check for niri session
-    if [ "$XDG_CURRENT_DESKTOP" != "niri" ] && [ "$DESKTOP_SESSION" != "niri" ]; then
+wayland_auto_args_preflight() {
+    # Check for Wayland session (not KDE or GNOME which have their own backends)
+    if [ "$XDG_SESSION_TYPE" != "wayland" ]; then
+        return 1
+    fi
+    # Exclude KDE and GNOME since they have their own specialized backends
+    if [ "$XDG_CURRENT_DESKTOP" = "KDE" ] || [ "$KDE_FULL_SESSION" = "true" ]; then
+        return 1
+    fi
+    if [ "$XDG_CURRENT_DESKTOP" = "GNOME" ] || [ "$DESKTOP_SESSION" = "gnome" ]; then
         return 1
     fi
     # Check that jq is available
@@ -334,7 +341,7 @@ gnome_randr_get_mode_info() {
     '
 }
 
-niri_randr_get_mode_info() {
+wayland_randr_get_mode_info() {
     local target_connector="$1"
 
     wlr-randr --json | jq -r --arg target "$target_connector" '
@@ -401,6 +408,13 @@ nonsteam_appid_detect() {
         APPID_FOLDER="heroic"
         # Set auto appid
         AUTO_APPID="$APPID_FOLDER/"$(echo "$command" | perl -pe 's/.+"heroic:\/\/launch\?appName=(.+)&.+\s+/\1/')
+
+    # Detect games launched by Lutris
+    elif echo "$command" | grep -E "lutris:rungame(id)?/" > /dev/null; then
+        # Set APPID_FOLDER
+        APPID_FOLDER="lutris"
+        # Set auto appid
+        AUTO_APPID="$APPID_FOLDER/"$(echo "$command" | perl -pe 's/.+"lutris:rungame(?:id)?\/(.+)"\s+/\1/')
     fi
 
     # Make config folder
@@ -481,9 +495,13 @@ if [ -z "$SCB_APPID" ]; then
 fi
 
 # If $SCB_APPID is still not set, attempt to get it from Lutris GAME_NAME
-if [ -z "$SCB_APPID" ] && [ -n "$GAME_NAME" ]; then
-    SCB_APPID="$GAME_NAME"
+if [ -z "$SCB_APPID" ] || [ "$SCB_APPID" = "null" ]; then
+    if [ -n "$GAME_NAME" ]; then
+        SCB_APPID="lutris/$GAME_NAME"
+    fi
 fi
+
+echo "[DEBUG] Final SCB_APPID: $SCB_APPID"
 
 # Load the SCB config file if it exists then apply the default args
 if [ -f "$SCB_CONFIGFILE" ]; then
@@ -510,7 +528,7 @@ if [ -f "$SCB_CONFIGFILE" ]; then
     PREFER_OUTPUT=$(echo "$gamescope_opts" | sed -nE 's/.*(-O|--prefer-output)[[:space:]]+([^[:space:]]+).*/\2/p')
 
     # Determine which desktop environment backend to use for auto-detection.
-    # Run KDE/GNOME preflight once and remember the result to avoid repeated messages.
+    # Run KDE/GNOME/Wayland preflight once and remember the result to avoid repeated messages.
     SCB_DETECT="none"
     if kde_auto_args_preflight; then
         SCB_DETECT="kde"
@@ -518,8 +536,8 @@ if [ -f "$SCB_CONFIGFILE" ]; then
         SCB_DETECT="gnome_gdctl"
     elif gnome_randr_auto_args_preflight; then
         SCB_DETECT="gnome_randr"
-    elif niri_auto_args_preflight; then
-        SCB_DETECT="niri"
+    elif wayland_auto_args_preflight; then
+        SCB_DETECT="wayland"
     else
         SCB_DETECT="none"
     fi
@@ -545,9 +563,11 @@ Please disable these flags in your ScopeBuddy configuration.
 Required dependencies:
   • KDE Plasma: kscreen-doctor and jq
   • GNOME: gdctl (with --format=json) or gnome-randr
+  • Other Wayland compositors (niri, mango, etc.): wlr-randr and jq
 
 Current desktop: ${XDG_CURRENT_DESKTOP:-not set}
 Session: ${DESKTOP_SESSION:-not set}
+Session type: ${XDG_SESSION_TYPE:-not set}
 
 For more information, see:
 https://github.com/HikariKnight/ScopeBuddy#auto-detection-features-scb_auto_"
@@ -570,9 +590,9 @@ https://github.com/HikariKnight/ScopeBuddy#auto-detection-features-scb_auto_"
             MODE_INFO=$(gnome_randr_get_mode_info "$PREFER_OUTPUT")
             WIDTH=$(echo "$MODE_INFO" | jq -r '.width')
             HEIGHT=$(echo "$MODE_INFO" | jq -r '.height')
-        elif [ "$SCB_DETECT" = "niri" ]; then
-            # width/height are mode-specific values from GNOME via gnome-randr
-            MODE_INFO=$(niri_randr_get_mode_info "$PREFER_OUTPUT")
+        elif [ "$SCB_DETECT" = "wayland" ]; then
+            # width/height are mode-specific values from Wayland compositors via wlr-randr
+            MODE_INFO=$(wayland_randr_get_mode_info "$PREFER_OUTPUT")
             WIDTH=$(echo "$MODE_INFO" | jq -r '.width')
             HEIGHT=$(echo "$MODE_INFO" | jq -r '.height')
         else
@@ -634,8 +654,8 @@ https://github.com/HikariKnight/ScopeBuddy#auto-detection-features-scb_auto_"
         elif [ "$SCB_DETECT" = "gnome_randr" ]; then
             MODE_INFO=$(gnome_randr_get_mode_info "$PREFER_OUTPUT")
             REFRESH_RATE=$(echo "$MODE_INFO" | jq -r '.refresh')
-        elif [ "$SCB_DETECT" = "niri" ]; then
-            MODE_INFO=$(niri_randr_get_mode_info "$PREFER_OUTPUT")
+        elif [ "$SCB_DETECT" = "wayland" ]; then
+            MODE_INFO=$(wayland_randr_get_mode_info "$PREFER_OUTPUT")
             echo "[DEBUG] wlr-randr MODE_INFO (SCB_AUTO_REFRESH): $MODE_INFO"
             REFRESH_RATE=$(echo "$MODE_INFO" | jq -r '.refresh')
             echo "[DEBUG] Extracted REFRESH_RATE: $REFRESH_RATE"
@@ -655,8 +675,8 @@ https://github.com/HikariKnight/ScopeBuddy#auto-detection-features-scb_auto_"
         elif [ "$SCB_DETECT" = "gnome_randr" ]; then
             MODE_INFO=$(gnome_randr_get_mode_info "$PREFER_OUTPUT")
             REFRESH_RATE=$(echo "$MODE_INFO" | jq -r '.refresh')
-        elif [ "$SCB_DETECT" = "niri" ]; then
-            MODE_INFO=$(niri_randr_get_mode_info "$PREFER_OUTPUT")
+        elif [ "$SCB_DETECT" = "wayland" ]; then
+            MODE_INFO=$(wayland_randr_get_mode_info "$PREFER_OUTPUT")
             echo "[DEBUG] wlr-randr MODE_INFO (SCB_AUTO_FRAME_LIMIT): $MODE_INFO"
             REFRESH_RATE=$(echo "$MODE_INFO" | jq -r '.refresh')
             echo "[DEBUG] Extracted REFRESH_RATE: $REFRESH_RATE"
